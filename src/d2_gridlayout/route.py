@@ -46,6 +46,7 @@ class RouteSpec:
     gap: int = 40
     offset: int = 0
     center: bool = False
+    split: int | None = None
 
 
 @dataclass(frozen=True)
@@ -136,11 +137,17 @@ def route_points(src: Rect, dst: Rect, spec: RouteSpec) -> list[Point]:
             along += spec.offset
             return [_edge_point(src, spec.exit, along), _edge_point(dst, spec.enter, along)]
         a = _edge_point(src, spec.exit, s_mid)
-        b = _edge_point(dst, spec.enter, (d_lo + d_hi) / 2)
+        b = _edge_point(dst, spec.enter, (d_lo + d_hi) / 2 + spec.offset)
         if spec.exit.horizontal:
-            mx = (a[0] + b[0]) / 2
+            if spec.split is not None:
+                mx = a[0] + (spec.split if spec.exit == Side.RIGHT else -spec.split)
+            else:
+                mx = (a[0] + b[0]) / 2
             return [a, (mx, a[1]), (mx, b[1]), b]
-        my = (a[1] + b[1]) / 2
+        if spec.split is not None:
+            my = a[1] + (spec.split if spec.exit == Side.BOTTOM else -spec.split)
+        else:
+            my = (a[1] + b[1]) / 2
         return [a, (a[0], my), (b[0], my), b]
 
     # Perpendicular: first leg leaves src along the exit axis, last leg enters dst.
@@ -189,16 +196,21 @@ def _toward(origin: Point, target: Point, d: float) -> Point:
     return (origin[0] + dx / n * d, origin[1] + dy / n * d) if n else origin
 
 
+def _has_horizontal_leg(points: list[Point]) -> bool:
+    return any(a[1] == b[1] for a, b in zip(points, points[1:]))
+
+
 def label_anchor(points: list[Point]) -> Point:
     """Where a route's label goes: above the middle of its longest horizontal leg.
 
-    A route with no horizontal leg gets its label beside its longest leg.
+    A route with no horizontal leg gets its label starting to the right of its
+    longest vertical leg (paired with `text-anchor: start` in `apply_routes`).
     """
     legs = list(zip(points, points[1:]))
     flat = [(a, b) for a, b in legs if a[1] == b[1]]
     a, b = max(flat or legs, key=lambda ab: _dist(*ab))
     mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
-    return (mx, my - LABEL_RISE) if flat else (mx + 2 * LABEL_RISE, my)
+    return (mx, my - LABEL_RISE) if flat else (mx + LABEL_RISE, my)
 
 
 _SHAPE = re.compile(
@@ -259,7 +271,7 @@ def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
     rects = shapes(svg)
     wanted = {edge_id(k)[0]: (edge_id(k), spec) for k, spec in routes.items()}
     found: set[str] = set()
-    mask_moves: list[tuple[Point, Point]] = []
+    mask_moves: list[tuple[Point, Point, bool]] = []
 
     def rewrite(m: re.Match[str]) -> str:
         name = _decode(m["id"])
@@ -275,8 +287,18 @@ def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
         if t is not None:
             ax, ay = label_anchor(pts)
             old_x, old_y = float(t["x"]), float(t["y"])
+            vertical = not _has_horizontal_leg(pts)
             body = body[: t.start()] + f'<text x="{_fmt(ax)}" y="{_fmt(ay)}"' + body[t.end():]
-            mask_moves.append(((old_x, old_y), (ax, ay)))
+            if vertical:
+                if "text-anchor:middle" in body:
+                    body = body.replace("text-anchor:middle", "text-anchor:start", 1)
+                else:
+                    body = body.replace(
+                        f'<text x="{_fmt(ax)}" y="{_fmt(ay)}"',
+                        f'<text x="{_fmt(ax)}" y="{_fmt(ay)}" text-anchor="start"',
+                        1,
+                    )
+            mask_moves.append(((old_x, old_y), (ax, ay), vertical))
         return m.group(0).replace(m["body"], body, 1)
 
     out = _GROUP.sub(rewrite, svg)
@@ -287,8 +309,8 @@ def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
             f"[routes] not in the SVG: {', '.join(sorted(missing))}. "
             f"D2 numbers <-> edges across both orders; edges present: {', '.join(present)}"
         )
-    for old, new in mask_moves:
-        out = _move_mask(out, old, new)
+    for old, new, vertical in mask_moves:
+        out = _move_mask(out, old, new, left_aligned=vertical)
     return out
 
 
@@ -298,7 +320,7 @@ _MASK_RECT = re.compile(
 )
 
 
-def _move_mask(svg: str, old: Point, new: Point) -> str:
+def _move_mask(svg: str, old: Point, new: Point, *, left_aligned: bool = False) -> str:
     """Move the mask holes under a label from its old text anchor to a new one.
 
     D2 cuts two holes per label: one in the diagram-wide mask and one in the
@@ -310,7 +332,8 @@ def _move_mask(svg: str, old: Point, new: Point) -> str:
     for m in _MASK_RECT.finditer(svg):
         x, y, w = float(m["x"]), float(m["y"]), float(m["w"])
         if abs(x + w / 2 - ox) <= 1.5 and abs(y + 20 - oy) <= 1:
-            moved = m.group(0).replace(f'x="{m["x"]}"', f'x="{_fmt(nx - w / 2)}"', 1)
+            new_x = nx if left_aligned else nx - w / 2
+            moved = m.group(0).replace(f'x="{m["x"]}"', f'x="{_fmt(new_x)}"', 1)
             moved = moved.replace(f'y="{m["y"]}"', f'y="{_fmt(ny - 20)}"', 1)
             out += [svg[last:m.start()], moved]
             last = m.end()

@@ -147,3 +147,29 @@ def test_same_side_gives_a_u_over_both_blocks() -> None:
     a = Rect(0, 100, 20, 20)  # top 100, centre x 10
     b = Rect(200, 90, 40, 40)  # top 90, centre x 220
     assert route_points(a, b, RouteSpec(Side.TOP, Side.TOP, gap=30)) == [(10, 96), (10, 56), (220, 56), (220, 86)]
+
+
+def test_offset_moves_z_route_along_entry_side() -> None:
+    b = Rect(300, 200, 50, 60)  # cy 230
+    pts = route_points(A, b, RouteSpec(Side.RIGHT, Side.LEFT, offset=18))
+    assert pts == [(104, 30), (200, 30), (200, 248), (296, 248)]
+
+
+def test_split_sets_z_route_bend_distance_from_exit() -> None:
+    b = Rect(300, 200, 50, 60)  # cy 230
+    pts = route_points(A, b, RouteSpec(Side.RIGHT, Side.LEFT, split=50))
+    assert pts == [(104, 30), (154, 30), (154, 230), (296, 230)]
+
+
+def test_vertical_only_route_left_aligns_label_to_right_of_line() -> None:
+    svg = (
+        f'<g class="{_b64("a")} x"><g class="shape" ><rect x="0" y="0" width="100" height="60" /></g></g>'
+        f'<g class="{_b64("b")} x"><g class="shape" ><rect x="0" y="200" width="100" height="60" /></g></g>'
+        f'<g class="{_b64("(a -&gt; b)[0]")} sig"><path d="M 1 2 L 3 4" stroke="blue" />'
+        '<text x="50" y="100" style="text-anchor:middle;font-size:15px">same filter code</text></g>'
+        '<mask><rect x="35" y="80" width="30" height="26" fill="rgba(0,0,0,0.75)"></rect></mask>'
+    )
+    out = apply_routes(svg, {"a -> b": RouteSpec(Side.BOTTOM, Side.TOP)})
+    assert '<text x="62" y="130"' in out
+    assert "text-anchor:start" in out
+    assert 'x="62" y="110" width="30"' in out

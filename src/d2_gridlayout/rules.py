@@ -107,6 +107,7 @@ def parse_rules(data: Mapping[str, Any]) -> Rules:
             spec = RouteSpec(
                 Side(v["exit"]), Side(v["enter"]), int(v.get("gap", 40)), int(v.get("offset", 0)),
                 bool(v.get("center", False)),
+                int(v["split"]) if "split" in v else None,
             )
         except (KeyError, ValueError):
             raise ValueError(f"[routes] {k}: exit and enter must each be left, right, top or bottom") from None
