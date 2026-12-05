@@ -95,7 +95,14 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
 
 
-def route_points(src: Rect, dst: Rect, spec: RouteSpec) -> list[Point]:
+def route_points(
+    src: Rect,
+    dst: Rect,
+    spec: RouteSpec,
+    *,
+    exit_along: float | None = None,
+    enter_along: float | None = None,
+) -> list[Point]:
     """The corner points of an orthogonal route from `src` to `dst`.
 
     The same side on both blocks gives a U whose far leg is `spec.gap` beyond
@@ -105,14 +112,20 @@ def route_points(src: Rect, dst: Rect, spec: RouteSpec) -> list[Point]:
     whose last leg is `spec.gap` long, or longer when the source does not
     reach that far.
 
+    `exit_along` and `enter_along`, when given, override the default port
+    positions along the exit and entry sides (used to evenly distribute
+    multiple edges sharing a side).
+
     Raises:
         ValueError: when the sides cannot be joined by an L that enters the
             chosen side from outside.
     """
     margin = 8
     if spec.exit == spec.enter:
-        a = _edge_point(src, spec.exit, sum(_span(src, spec.exit)) / 2 + spec.offset)
-        b = _edge_point(dst, spec.enter, sum(_span(dst, spec.enter)) / 2)
+        a_along = (exit_along if exit_along is not None else sum(_span(src, spec.exit)) / 2) + spec.offset
+        b_along = enter_along if enter_along is not None else sum(_span(dst, spec.enter)) / 2
+        a = _edge_point(src, spec.exit, a_along)
+        b = _edge_point(dst, spec.enter, b_along)
         if spec.exit.horizontal:
             x = (max if spec.exit == Side.RIGHT else min)(a[0], b[0])
             x += spec.gap if spec.exit == Side.RIGHT else -spec.gap
@@ -123,21 +136,31 @@ def route_points(src: Rect, dst: Rect, spec: RouteSpec) -> list[Point]:
     if spec.exit.horizontal == spec.enter.horizontal:
         s_lo, s_hi = _span(src, spec.exit)
         d_lo, d_hi = _span(dst, spec.enter)
-        s_mid = (s_lo + s_hi) / 2
+        s_mid = exit_along if exit_along is not None else (s_lo + s_hi) / 2
+        d_mid = enter_along if enter_along is not None else (d_lo + d_hi) / 2
         m = min(margin, (s_hi - s_lo) / 2, (d_hi - d_lo) / 2)
         lo, hi = max(s_lo, d_lo) + m, min(s_hi, d_hi) - m
         if lo <= hi:
-            d_mid = (d_lo + d_hi) / 2
-            if lo <= s_mid <= hi:
-                along = s_mid
-            elif lo <= d_mid <= hi:
-                along = d_mid
+            if exit_along is not None and enter_along is not None and abs(exit_along - enter_along) > 0.5:
+                along_straight: float | None = None
+            elif exit_along is not None and lo <= exit_along <= hi:
+                along_straight = exit_along
+            elif enter_along is not None and lo <= enter_along <= hi:
+                along_straight = enter_along
+            elif exit_along is None and enter_along is None:
+                if lo <= s_mid <= hi:
+                    along_straight = s_mid
+                elif lo <= d_mid <= hi:
+                    along_straight = d_mid
+                else:
+                    along_straight = (lo + hi) / 2
             else:
-                along = (lo + hi) / 2
-            along += spec.offset
-            return [_edge_point(src, spec.exit, along), _edge_point(dst, spec.enter, along)]
+                along_straight = None
+            if along_straight is not None:
+                along = along_straight + spec.offset
+                return [_edge_point(src, spec.exit, along), _edge_point(dst, spec.enter, along)]
         a = _edge_point(src, spec.exit, s_mid)
-        b = _edge_point(dst, spec.enter, (d_lo + d_hi) / 2 + spec.offset)
+        b = _edge_point(dst, spec.enter, d_mid + spec.offset)
         if spec.exit.horizontal:
             if spec.split is not None:
                 mx = a[0] + (spec.split if spec.exit == Side.RIGHT else -spec.split)
@@ -153,16 +176,27 @@ def route_points(src: Rect, dst: Rect, spec: RouteSpec) -> list[Point]:
     # Perpendicular: first leg leaves src along the exit axis, last leg enters dst.
     d_lo, d_hi = _span(dst, spec.enter)
     s_lo, s_hi = _span(src, spec.exit)
-    end = _edge_point(dst, spec.enter, (d_lo + d_hi) / 2 + spec.offset)
+    d_target = enter_along if enter_along is not None else (d_lo + d_hi) / 2
+    end = _edge_point(dst, spec.enter, d_target + spec.offset)
     toward = {Side.TOP: -1, Side.BOTTOM: 1, Side.LEFT: -1, Side.RIGHT: 1}[spec.enter]
     s_mid = (s_lo + s_hi) / 2
     if spec.exit.horizontal:  # enter is top or bottom
-        y = s_mid if spec.center else _clamp(end[1] + toward * spec.gap, s_lo + margin, s_hi - margin)
+        if spec.center:
+            y = s_mid
+        elif exit_along is not None and (exit_along - end[1]) * toward > 0:
+            y = exit_along
+        else:
+            y = _clamp(end[1] + toward * spec.gap, s_lo + margin, s_hi - margin)
         if (y - end[1]) * toward <= 0:
             raise ValueError("source does not reach past the entry side")
         start = _edge_point(src, spec.exit, y)
         return [start, (end[0], y), end]
-    x = s_mid if spec.center else _clamp(end[0] + toward * spec.gap, s_lo + margin, s_hi - margin)
+    if spec.center:
+        x = s_mid
+    elif exit_along is not None and (exit_along - end[0]) * toward > 0:
+        x = exit_along
+    else:
+        x = _clamp(end[0] + toward * spec.gap, s_lo + margin, s_hi - margin)
     if (x - end[0]) * toward <= 0:
         raise ValueError("source does not reach past the entry side")
     start = _edge_point(src, spec.exit, x)
@@ -262,6 +296,39 @@ def edge_id(key: str) -> tuple[str, str, str]:
     return f"({m['src']} {m['op']} {m['dst']})[{m['i'] or 0}]", m["src"], m["dst"]
 
 
+def _distribute_ports(
+    wanted: Mapping[str, tuple[tuple[str, str, str], RouteSpec]],
+    rects: Mapping[str, Rect],
+) -> dict[tuple[str, str], float]:
+    """Evenly space ports on any `(block, side)` shared by two or more routed edges.
+
+    Edges are ordered along the side by the opposite block's centre so lines
+    leave in geometric order without crossing. Endpoints with an explicit
+    `offset` or `center=True` on an exit are left alone.
+    """
+    groups: dict[tuple[str, Side], list[tuple[float, str, str]]] = {}
+    for eid, ((_, src, dst), spec) in wanted.items():
+        if src not in rects or dst not in rects:
+            continue
+        if spec.offset == 0 and not spec.center:
+            other = rects[dst].cy if spec.exit.horizontal else rects[dst].cx
+            groups.setdefault((src, spec.exit), []).append((other, eid, "exit"))
+        if spec.offset == 0:
+            other = rects[src].cy if spec.enter.horizontal else rects[src].cx
+            groups.setdefault((dst, spec.enter), []).append((other, eid, "enter"))
+
+    slots: dict[tuple[str, str], float] = {}
+    for (node, side), entries in groups.items():
+        if len(entries) < 2:
+            continue
+        lo, hi = _span(rects[node], side)
+        entries.sort(key=lambda item: (item[0], item[1]))
+        n = len(entries)
+        for i, (_, eid, kind) in enumerate(entries):
+            slots[(eid, kind)] = lo + (hi - lo) * (i + 1) / (n + 1)
+    return slots
+
+
 def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
     """Rewrite the paths, labels and label masks of the routed edges in a D2 SVG.
 
@@ -270,6 +337,7 @@ def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
     """
     rects = shapes(svg)
     wanted = {edge_id(k)[0]: (edge_id(k), spec) for k, spec in routes.items()}
+    ports = _distribute_ports(wanted, rects)
     found: set[str] = set()
     mask_moves: list[tuple[Point, Point, bool]] = []
 
@@ -281,7 +349,13 @@ def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
         if src not in rects or dst not in rects:
             raise ValueError(f"[routes] {name}: block {src if src not in rects else dst} not found")
         found.add(name)
-        pts = route_points(rects[src], rects[dst], spec)
+        pts = route_points(
+            rects[src],
+            rects[dst],
+            spec,
+            exit_along=ports.get((name, "exit")),
+            enter_along=ports.get((name, "enter")),
+        )
         body = re.sub(r'<path d="[^"]*"', f'<path d="{path_d(pts)}"', m["body"], count=1)
         t = _TEXT.search(body)
         if t is not None:
@@ -330,11 +404,12 @@ def _move_mask(svg: str, old: Point, new: Point, *, left_aligned: bool = False) 
     out: list[str] = []
     last = 0
     for m in _MASK_RECT.finditer(svg):
-        x, y, w = float(m["x"]), float(m["y"]), float(m["w"])
-        if abs(x + w / 2 - ox) <= 1.5 and abs(y + 20 - oy) <= 1:
+        x, y, w, h = float(m["x"]), float(m["y"]), float(m["w"]), float(m["h"])
+        if abs(x + w / 2 - ox) <= 1.5 and y <= oy <= y + h + 2:
             new_x = nx if left_aligned else nx - w / 2
+            new_y = y + (ny - oy)
             moved = m.group(0).replace(f'x="{m["x"]}"', f'x="{_fmt(new_x)}"', 1)
-            moved = moved.replace(f'y="{m["y"]}"', f'y="{_fmt(ny - 20)}"', 1)
+            moved = moved.replace(f'y="{m["y"]}"', f'y="{_fmt(new_y)}"', 1)
             out += [svg[last:m.start()], moved]
             last = m.end()
     return "".join(out) + svg[last:]

@@ -173,3 +173,40 @@ def test_vertical_only_route_left_aligns_label_to_right_of_line() -> None:
     assert '<text x="62" y="130"' in out
     assert "text-anchor:start" in out
     assert 'x="62" y="110" width="30"' in out
+
+
+def test_shared_side_ports_are_evenly_spaced_and_ordered() -> None:
+    svg = (
+        f'<g class="{_b64("src")} x"><g class="shape" ><rect x="0" y="0" width="120" height="60" /></g></g>'
+        f'<g class="{_b64("left")} x"><g class="shape" ><rect x="-200" y="200" width="100" height="60" /></g></g>'
+        f'<g class="{_b64("mid")} x"><g class="shape" ><rect x="10" y="200" width="100" height="60" /></g></g>'
+        f'<g class="{_b64("right")} x"><g class="shape" ><rect x="300" y="200" width="100" height="60" /></g></g>'
+        f'<g class="{_b64("(src -&gt; right)[0]")} sig"><path d="M 0 0 L 1 1" /></g>'
+        f'<g class="{_b64("(src -&gt; left)[0]")} sig"><path d="M 0 0 L 1 1" /></g>'
+        f'<g class="{_b64("(src -&gt; mid)[0]")} sig"><path d="M 0 0 L 1 1" /></g>'
+    )
+    out = apply_routes(
+        svg,
+        {
+            "src -> right": RouteSpec(Side.BOTTOM, Side.TOP),
+            "src -> left": RouteSpec(Side.BOTTOM, Side.TOP),
+            "src -> mid": RouteSpec(Side.BOTTOM, Side.TOP),
+        },
+    )
+    # 3 edges sharing src.bottom (x=0..120) -> ports at x=30, 60, 90 ordered left, mid, right
+    assert 'd="M 30 64 ' in out
+    assert 'd="M 60 64 L 60 196"' in out
+    assert 'd="M 90 64 ' in out
+
+
+def test_move_mask_handles_smaller_font_sizes() -> None:
+    svg = (
+        f'<g class="{_b64("a")} x"><g class="shape" ><rect x="0" y="0" width="100" height="60" /></g></g>'
+        f'<g class="{_b64("b")} x"><g class="shape" ><rect x="300" y="0" width="100" height="60" /></g></g>'
+        f'<g class="{_b64("(a -&gt; b)[0]")} sig"><path d="M 1 2 L 3 4" />'
+        '<text x="50" y="100" style="text-anchor:middle;font-size:16px">lbl</text></g>'
+        '<mask><rect x="35" y="84" width="30" height="21" fill="rgba(0,0,0,0.75)"></rect></mask>'
+    )
+    out = apply_routes(svg, {"a -> b": RouteSpec(Side.RIGHT, Side.LEFT)})
+    # old y=84, oy=100 -> new ay=18 -> new y = 84 + (18 - 100) = 2
+    assert 'x="185" y="2" width="30" height="21"' in out
