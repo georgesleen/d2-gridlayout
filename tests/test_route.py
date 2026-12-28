@@ -93,6 +93,33 @@ def test_apply_routes_moves_the_edge_mask_hole_too() -> None:
     assert 'x="184.5" y="-2" width="31"' in out
 
 
+def test_apply_routes_reads_self_closed_masks_and_moves_the_label_wash() -> None:
+    svg = (
+        SVG.replace('class="shape" >', 'class="shape">')
+        .replace("></rect>", "/>")
+        .replace("<text", '<rect x="34" y="79" width="32" height="28" rx="4" fill="#FFF" class="edge-label-wash"/><text')
+    )
+    out = apply_routes(svg, {"a -> b": RouteSpec(Side.RIGHT, Side.LEFT)})
+    assert 'x="185" y="-2" width="30"' in out
+    assert 'x="184" y="-3" width="32"' in out
+
+
+def test_apply_routes_draws_a_shared_edge_on_its_own_path() -> None:
+    shaft = '<g class="sig"><g fill="none" class="shared-shaft connection"><path d="M 1 2 L 3 4"/></g></g>'
+    svg = SVG.replace('stroke="blue" />', 'class="connection" stroke-opacity="0"/>', 1) + shaft
+    out = apply_routes(svg, {"a -> b": RouteSpec(Side.RIGHT, Side.LEFT)})
+    assert '<path d="M 104 30 L 296 30" class="connection"/>' in out
+    assert "shared-shaft" not in out and "stroke-opacity" not in out
+
+
+def test_apply_routes_drops_crossing_gaps_and_still_moves_the_label() -> None:
+    path = '<path d="M 1 2 L 3 4" stroke="blue" />'
+    svg = SVG.replace(path, f'<g mask="url(#d2-1-cg4)">{path}</g>')
+    out = apply_routes(svg, {"a -> b": RouteSpec(Side.RIGHT, Side.LEFT)})
+    assert "-cg4" not in out
+    assert '<text x="200" y="18"' in out
+
+
 def test_shapes_and_missing_edge() -> None:
     assert shapes(SVG)["b"] == Rect(300, -100, 50, 400)
     with pytest.raises(ValueError):

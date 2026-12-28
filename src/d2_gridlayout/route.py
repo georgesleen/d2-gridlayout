@@ -248,15 +248,18 @@ def label_anchor(points: list[Point]) -> Point:
 
 
 _SHAPE = re.compile(
-    r'<g class="(?P<id>[A-Za-z0-9+/=]+)[^"]*"><g class="shape" ><(?:rect|image)[^>]*?'
+    r'<g class="(?P<id>[A-Za-z0-9+/=]+)[^"]*"><g class="shape"\s*><(?:rect|image)[^>]*?'
     r' x="(?P<x>[-\d.]+)" y="(?P<y>[-\d.]+)" width="(?P<w>[\d.]+)" height="(?P<h>[\d.]+)"'
 )
 _ELLIPSE = re.compile(
-    r'<g class="(?P<id>[A-Za-z0-9+/=]+)[^"]*"><g class="shape" ><ellipse[^>]*?'
+    r'<g class="(?P<id>[A-Za-z0-9+/=]+)[^"]*"><g class="shape"\s*><ellipse[^>]*?'
     r' rx="(?P<rx>[\d.]+)" ry="(?P<ry>[\d.]+)" cx="(?P<cx>[-\d.]+)" cy="(?P<cy>[-\d.]+)"'
 )
 _GROUP = re.compile(r'<g class="(?P<id>[A-Za-z0-9+/=]+)[^"]*">(?P<body>(?:(?!</g>).)*?<path d="[^"]*".*?)</g>', re.S)
 _TEXT = re.compile(r'<text x="(?P<x>[-\d.]+)" y="(?P<y>[-\d.]+)"')
+_SHARED_SHAFT = re.compile(r'<g class="[^"]*"><g [^>]*class="shared-shaft connection"[^>]*>(?:<path [^>]*/>)*</g></g>')
+_HIDDEN_EDGE = re.compile(r'(<path [^>]*class="connection"[^>]*?) stroke-opacity="0"')
+_CROSSING_GAP = re.compile(r'<g mask="url\(#[^)"]*-cg\d+\)">(?P<path><path [^>]*/>)</g>')
 
 
 def _decode(b64: str) -> str | None:
@@ -279,6 +282,12 @@ def shapes(svg: str) -> dict[str, Rect]:
             rx, ry = float(m["rx"]), float(m["ry"])
             out[name] = Rect(float(m["cx"]) - rx, float(m["cy"]) - ry, 2 * rx, 2 * ry)
     return out
+
+
+def _separate_edges(svg: str) -> str:
+    """Give every edge its own visible, unbroken path, as D2 draws it without shared shafts and crossing gaps."""
+    svg = _HIDDEN_EDGE.sub(r"\1", _SHARED_SHAFT.sub("", svg))
+    return _CROSSING_GAP.sub(lambda m: m["path"], svg)
 
 
 _EDGE_KEY = re.compile(r"^\(?\s*(?P<src>\S+)\s+(?P<op><->|->|<-|--)\s+(?P<dst>[^)\s\[]+)\s*\)?(?:\[(?P<i>\d+)\])?$")
@@ -335,6 +344,8 @@ def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
     Raises:
         ValueError: when a routed edge or one of its blocks is not in the SVG.
     """
+    if routes:
+        svg = _separate_edges(svg)
     rects = shapes(svg)
     wanted = {edge_id(k)[0]: (edge_id(k), spec) for k, spec in routes.items()}
     ports = _distribute_ports(wanted, rects)
@@ -372,6 +383,7 @@ def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
                         f'<text x="{_fmt(ax)}" y="{_fmt(ay)}" text-anchor="start"',
                         1,
                     )
+            body = _move_rects(_LABEL_WASH, body, (old_x, old_y), (ax, ay), left_aligned=vertical)
             mask_moves.append(((old_x, old_y), (ax, ay), vertical))
         return m.group(0).replace(m["body"], body, 1)
 
@@ -384,26 +396,25 @@ def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
             f"D2 numbers <-> edges across both orders; edges present: {', '.join(present)}"
         )
     for old, new, vertical in mask_moves:
-        out = _move_mask(out, old, new, left_aligned=vertical)
+        out = _move_rects(_MASK_RECT, out, old, new, left_aligned=vertical)
     return out
 
 
-_MASK_RECT = re.compile(
-    r'<rect x="(?P<x>[-\d.]+)" y="(?P<y>[-\d.]+)" width="(?P<w>[\d.]+)" height="(?P<h>[\d.]+)" '
-    r'fill="(?:rgba\(0,0,0,0.75\)|black)">'
-)
+_RECT = r'<rect x="(?P<x>[-\d.]+)" y="(?P<y>[-\d.]+)" width="(?P<w>[\d.]+)" height="(?P<h>[\d.]+)" '
+_MASK_RECT = re.compile(_RECT + r'fill="(?:rgba\(0,0,0,0.75\)|black)"\s*/?>')
+_LABEL_WASH = re.compile(_RECT + r'[^>]*class="edge-label-wash[^>]*>')
 
 
-def _move_mask(svg: str, old: Point, new: Point, *, left_aligned: bool = False) -> str:
-    """Move the mask holes under a label from its old text anchor to a new one.
+def _move_rects(pattern: re.Pattern[str], svg: str, old: Point, new: Point, *, left_aligned: bool = False) -> str:
+    """Move the matching rectangles under a label from its old text anchor to a new one.
 
-    D2 cuts two holes per label: one in the diagram-wide mask and one in the
-    edge's own mask, which hides the edge's line under the label.
+    D2 cuts a hole per label in the diagram-wide mask, and can add one in the
+    edge's own mask and a background patch behind the text.
     """
     (ox, oy), (nx, ny) = old, new
     out: list[str] = []
     last = 0
-    for m in _MASK_RECT.finditer(svg):
+    for m in pattern.finditer(svg):
         x, y, w, h = float(m["x"]), float(m["y"]), float(m["w"]), float(m["h"])
         if abs(x + w / 2 - ox) <= 1.5 and y <= oy <= y + h + 2:
             new_x = nx if left_aligned else nx - w / 2
