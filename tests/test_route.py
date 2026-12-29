@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from d2_gridlayout.route import (
-    END_GAP, Rect, RouteSpec, Side, apply_routes, edge_id, label_anchor, path_d, route_points, shapes,
+    END_GAP, Rect, RouteSpec, Side, apply_routes, edge_id, inset_titles, label_anchor, path_d, route_points, shapes,
 )
 from d2_gridlayout.rules import parse_rules
 
@@ -237,3 +237,51 @@ def test_move_mask_handles_smaller_font_sizes() -> None:
     out = apply_routes(svg, {"a -> b": RouteSpec(Side.RIGHT, Side.LEFT)})
     # old y=84, oy=100 -> new ay=18 -> new y = 84 + (18 - 100) = 2
     assert 'x="185" y="2" width="30" height="21"' in out
+
+
+def _block(name: str, x: int, y: int, w: int, h: int) -> str:
+    return f'<g class="{_b64(name)} x"><g class="shape" ><rect x="{x}" y="{y}" width="{w}" height="{h}" /></g></g>'
+
+
+def _line(edge: str) -> str:
+    return f'<g class="{_b64(edge.replace(">", "&gt;"))} sig"><path d="M 0 0 L 1 1" /></g>'
+
+
+ACROSS = RouteSpec(Side.RIGHT, Side.LEFT)
+
+
+def test_lines_from_a_tall_block_run_straight_to_the_blocks_across_from_it() -> None:
+    svg = _block("bus", 0, 0, 100, 1000) + _block("a", 300, 50, 100, 60) + _block("b", 300, 200, 100, 60)
+    svg += _line("(bus -> a)[0]") + _line("(bus -> b)[0]")
+    out = apply_routes(svg, {"bus -> a": ACROSS, "bus -> b": ACROSS})
+    assert 'd="M 104 80 L 296 80"' in out
+    assert 'd="M 104 230 L 296 230"' in out
+
+
+def test_two_lines_between_the_same_blocks_run_straight_and_apart() -> None:
+    svg = _block("bus", 0, 0, 100, 1000) + _block("a", 300, 100, 100, 90)
+    svg += _line("(bus -> a)[0]") + _line("(bus -> a)[1]")
+    out = apply_routes(svg, {"bus -> a": ACROSS, "bus -> a[1]": ACROSS})
+    assert 'd="M 104 130 L 296 130"' in out
+    assert 'd="M 104 160 L 296 160"' in out
+
+
+def test_a_line_that_must_bend_keeps_clear_of_the_straight_ones() -> None:
+    svg = _block("bus", 0, 0, 100, 100) + _block("a", 300, 20, 100, 60) + _block("low", 300, 400, 100, 60)
+    svg += _line("(bus -> a)[0]") + _line("(bus -> low)[0]")
+    out = apply_routes(svg, {"bus -> a": ACROSS, "bus -> low": ACROSS})
+    assert 'd="M 104 50 L 296 50"' in out
+    assert 'd="M 104 75 ' in out
+
+
+def test_label_goes_to_the_longest_part_between_box_borders() -> None:
+    line = [(0.0, 50.0), (400.0, 50.0)]
+    assert label_anchor(line, [Rect(-50, 0, 150, 100)]) == (250, 38)
+    assert label_anchor(line, [Rect(-50, 200, 150, 100)]) == (200, 38)
+
+
+def test_box_titles_move_inside_the_border() -> None:
+    title = '<text x="28" y="31" style="text-anchor:middle;font-size:26px">DUT</text></g>'
+    svg = _block("dut", 0, 0, 500, 400).removesuffix("</g>") + title
+    assert '<text x="16" y="31" style="text-anchor:start;font-size:26px">DUT' in inset_titles(svg, ["dut"])
+    assert inset_titles(svg, ["other"]) == svg

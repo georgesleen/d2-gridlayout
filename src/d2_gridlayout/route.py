@@ -7,7 +7,7 @@ import html
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Mapping
+from typing import Iterable, Mapping, Sequence
 
 END_GAP = 4
 """Gap D2 leaves between a line end and its shape, in px."""
@@ -15,6 +15,12 @@ CORNER = 10
 """Corner radius of a routed line, in px."""
 LABEL_RISE = 12
 """Height of a label's baseline above its line, in px."""
+PORT_MARGIN = 8
+"""Smallest distance from a straight line to the end of a block's side, in px."""
+PORT_GAP = 16
+"""Smallest distance between two straight lines on one side of a block, in px."""
+TITLE_INSET = 16
+"""Distance from a background box's left border to its title, in px."""
 
 
 class Side(Enum):
@@ -95,6 +101,15 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
 
 
+def _overlap(src: Rect, dst: Rect, spec: RouteSpec) -> tuple[float, float] | None:
+    """The range of positions where a straight line joins the two sides, or None."""
+    s_lo, s_hi = _span(src, spec.exit)
+    d_lo, d_hi = _span(dst, spec.enter)
+    m = min(PORT_MARGIN, (s_hi - s_lo) / 2, (d_hi - d_lo) / 2)
+    lo, hi = max(s_lo, d_lo) + m, min(s_hi, d_hi) - m
+    return (lo, hi) if lo <= hi else None
+
+
 def route_points(
     src: Rect,
     dst: Rect,
@@ -120,7 +135,6 @@ def route_points(
         ValueError: when the sides cannot be joined by an L that enters the
             chosen side from outside.
     """
-    margin = 8
     if spec.exit == spec.enter:
         a_along = (exit_along if exit_along is not None else sum(_span(src, spec.exit)) / 2) + spec.offset
         b_along = enter_along if enter_along is not None else sum(_span(dst, spec.enter)) / 2
@@ -138,9 +152,9 @@ def route_points(
         d_lo, d_hi = _span(dst, spec.enter)
         s_mid = exit_along if exit_along is not None else (s_lo + s_hi) / 2
         d_mid = enter_along if enter_along is not None else (d_lo + d_hi) / 2
-        m = min(margin, (s_hi - s_lo) / 2, (d_hi - d_lo) / 2)
-        lo, hi = max(s_lo, d_lo) + m, min(s_hi, d_hi) - m
-        if lo <= hi:
+        overlap = _overlap(src, dst, spec)
+        if overlap is not None:
+            lo, hi = overlap
             if exit_along is not None and enter_along is not None and abs(exit_along - enter_along) > 0.5:
                 along_straight: float | None = None
             elif exit_along is not None and lo <= exit_along <= hi:
@@ -186,7 +200,7 @@ def route_points(
         elif exit_along is not None and (exit_along - end[1]) * toward > 0:
             y = exit_along
         else:
-            y = _clamp(end[1] + toward * spec.gap, s_lo + margin, s_hi - margin)
+            y = _clamp(end[1] + toward * spec.gap, s_lo + PORT_MARGIN, s_hi - PORT_MARGIN)
         if (y - end[1]) * toward <= 0:
             raise ValueError("source does not reach past the entry side")
         start = _edge_point(src, spec.exit, y)
@@ -196,7 +210,7 @@ def route_points(
     elif exit_along is not None and (exit_along - end[0]) * toward > 0:
         x = exit_along
     else:
-        x = _clamp(end[0] + toward * spec.gap, s_lo + margin, s_hi - margin)
+        x = _clamp(end[0] + toward * spec.gap, s_lo + PORT_MARGIN, s_hi - PORT_MARGIN)
     if (x - end[0]) * toward <= 0:
         raise ValueError("source does not reach past the entry side")
     start = _edge_point(src, spec.exit, x)
@@ -234,15 +248,23 @@ def _has_horizontal_leg(points: list[Point]) -> bool:
     return any(a[1] == b[1] for a, b in zip(points, points[1:]))
 
 
-def label_anchor(points: list[Point]) -> Point:
+def label_anchor(points: list[Point], boxes: Iterable[Rect] = ()) -> Point:
     """Where a route's label goes: above the middle of its longest horizontal leg.
 
-    A route with no horizontal leg gets its label starting to the right of its
-    longest vertical leg (paired with `text-anchor: start` in `apply_routes`).
+    The side borders of `boxes` cut the leg into parts, and the label goes to
+    the longest part. A route with no horizontal leg gets its label starting to
+    the right of its longest vertical leg (paired with `text-anchor: start` in
+    `apply_routes`).
     """
     legs = list(zip(points, points[1:]))
     flat = [(a, b) for a, b in legs if a[1] == b[1]]
     a, b = max(flat or legs, key=lambda ab: _dist(*ab))
+    if flat:
+        y = a[1]
+        left, right = sorted((a[0], b[0]))
+        borders = {x for box in boxes if box.y <= y <= box.bottom for x in (box.x, box.right) if left < x < right}
+        cuts = sorted({left, right} | borders)
+        a, b = max((((x1, y), (x2, y)) for x1, x2 in zip(cuts, cuts[1:])), key=lambda ab: _dist(*ab))
     mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
     return (mx, my - LABEL_RISE) if flat else (mx + LABEL_RISE, my)
 
@@ -305,41 +327,103 @@ def edge_id(key: str) -> tuple[str, str, str]:
     return f"({m['src']} {m['op']} {m['dst']})[{m['i'] or 0}]", m["src"], m["dst"]
 
 
+@dataclass(frozen=True)
+class _Port:
+    """One end of a routed edge on a side of a block. `toward` is where on that side the line heads."""
+
+    toward: float
+    edge: str
+    end: str
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return self.edge, self.end
+
+
+def _spread(
+    ports: Sequence[_Port], span: tuple[float, float], placed: Mapping[tuple[str, str], float]
+) -> dict[tuple[str, str], float]:
+    """Positions for all ports of one side: the placed ones stay, the others space evenly between them."""
+    ordered = sorted(ports, key=lambda p: (placed.get(p.key, p.toward), p.edge))
+    out: dict[tuple[str, str], float] = {}
+    start = span[0]
+    waiting: list[_Port] = []
+    for port in [*ordered, None]:
+        if port is not None and port.key not in placed:
+            waiting.append(port)
+            continue
+        stop = span[1] if port is None else placed[port.key]
+        for i, w in enumerate(waiting):
+            out[w.key] = start + (stop - start) * (i + 1) / (len(waiting) + 1)
+        waiting = []
+        start = stop
+        if port is not None:
+            out[port.key] = stop
+    return out
+
+
 def _distribute_ports(
     wanted: Mapping[str, tuple[tuple[str, str, str], RouteSpec]],
     rects: Mapping[str, Rect],
 ) -> dict[tuple[str, str], float]:
-    """Evenly space ports on any `(block, side)` shared by two or more routed edges.
+    """Place the ports of the routed edges along the sides of their blocks.
 
-    Edges are ordered along the side by the opposite block's centre so lines
-    leave in geometric order without crossing. Endpoints with an explicit
-    `offset` or `center=True` on an exit are left alone.
+    Two blocks that face each other get a straight line, set by the block with
+    fewer lines on its side. The other ports of a side space evenly between the
+    straight ones, in the order of their opposite blocks. Edges with an explicit
+    `offset`, and ends with `center=True` on an exit, are left alone.
     """
-    groups: dict[tuple[str, Side], list[tuple[float, str, str]]] = {}
+    groups: dict[tuple[str, Side], list[_Port]] = {}
+    straight: dict[str, tuple[float, float]] = {}
     for eid, ((_, src, dst), spec) in wanted.items():
-        if src not in rects or dst not in rects:
+        if src not in rects or dst not in rects or spec.offset != 0:
             continue
-        if spec.offset == 0 and not spec.center:
-            other = rects[dst].cy if spec.exit.horizontal else rects[dst].cx
-            groups.setdefault((src, spec.exit), []).append((other, eid, "exit"))
-        if spec.offset == 0:
-            other = rects[src].cy if spec.enter.horizontal else rects[src].cx
-            groups.setdefault((dst, spec.enter), []).append((other, eid, "enter"))
+        facing = spec.exit != spec.enter and spec.exit.horizontal == spec.enter.horizontal
+        overlap = _overlap(rects[src], rects[dst], spec) if facing and spec.split is None and not spec.center else None
+        if overlap is not None:
+            straight[eid] = overlap
+        for own, own_side, other, other_side, end in (
+            (src, spec.exit, dst, spec.enter, "exit"),
+            (dst, spec.enter, src, spec.exit, "enter"),
+        ):
+            if end == "exit" and spec.center:
+                continue
+            horizontal = own_side.horizontal
+            toward = rects[other].cy if horizontal else rects[other].cx
+            if overlap is not None:
+                toward = _clamp(rects[own].cy if horizontal else rects[own].cx, *_span(rects[other], other_side))
+            groups.setdefault((own, own_side), []).append(_Port(toward, eid, end))
 
-    slots: dict[tuple[str, str], float] = {}
-    for (node, side), entries in groups.items():
-        if len(entries) < 2:
-            continue
-        lo, hi = _span(rects[node], side)
-        entries.sort(key=lambda item: (item[0], item[1]))
-        n = len(entries)
-        for i, (_, eid, kind) in enumerate(entries):
-            slots[(eid, kind)] = lo + (hi - lo) * (i + 1) / (n + 1)
+    def sides(eid: str) -> list[tuple[int, float, str, tuple[str, Side]]]:
+        """Both ends of an edge, the one with the fewest lines on its side first."""
+        (_, src, dst), spec = wanted[eid]
+        ends = (("exit", (src, spec.exit)), ("enter", (dst, spec.enter)))
+        found = []
+        for end, side in ends:
+            lo, hi = _span(rects[side[0]], side[1])
+            found.append((len(groups[side]), hi - lo, end, side))
+        return sorted(found, key=lambda f: f[:2])
+
+    placed: dict[tuple[str, str], float] = {}
+    for eid in sorted(straight, key=lambda e: (sides(e)[0][:2], e)):
+        ends = sides(eid)
+        _, _, end, side = ends[0]
+        along = _clamp(_spread(groups[side], _span(rects[side[0]], side[1]), placed)[(eid, end)], *straight[eid])
+        taken = [placed[p.key] for *_, s in ends for p in groups[s] if p.key in placed]
+        if all(abs(along - t) >= PORT_GAP for t in taken):
+            placed |= {(eid, "exit"): along, (eid, "enter"): along}
+
+    slots = dict(placed)
+    for (node, node_side), ports in groups.items():
+        if len(ports) >= 2:
+            slots |= _spread(ports, _span(rects[node], node_side), placed)
     return slots
 
 
-def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
+def apply_routes(svg: str, routes: Mapping[str, RouteSpec], boxes: Iterable[str] = ()) -> str:
     """Rewrite the paths, labels and label masks of the routed edges in a D2 SVG.
+
+    `boxes` are the ids of the background boxes, whose borders the labels avoid.
 
     Raises:
         ValueError: when a routed edge or one of its blocks is not in the SVG.
@@ -349,6 +433,7 @@ def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
     rects = shapes(svg)
     wanted = {edge_id(k)[0]: (edge_id(k), spec) for k, spec in routes.items()}
     ports = _distribute_ports(wanted, rects)
+    walls = [rects[b] for b in boxes if b in rects]
     found: set[str] = set()
     mask_moves: list[tuple[Point, Point, bool]] = []
 
@@ -370,7 +455,7 @@ def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
         body = re.sub(r'<path d="[^"]*"', f'<path d="{path_d(pts)}"', m["body"], count=1)
         t = _TEXT.search(body)
         if t is not None:
-            ax, ay = label_anchor(pts)
+            ax, ay = label_anchor(pts, walls)
             old_x, old_y = float(t["x"]), float(t["y"])
             vertical = not _has_horizontal_leg(pts)
             body = body[: t.start()] + f'<text x="{_fmt(ax)}" y="{_fmt(ay)}"' + body[t.end():]
@@ -400,6 +485,23 @@ def apply_routes(svg: str, routes: Mapping[str, RouteSpec]) -> str:
     return out
 
 
+def inset_titles(svg: str, boxes: Iterable[str]) -> str:
+    """Left-align the title of each background box, TITLE_INSET inside its border."""
+    names = set(boxes)
+
+    def inset(m: re.Match[str]) -> str:
+        if _decode(m["id"]) not in names:
+            return m.group(0)
+        x = float(m["x"]) + TITLE_INSET
+        return f'{m["shape"]}<text x="{_fmt(x)}"{m["rest"]}text-anchor:start'
+
+    return _BOX_TITLE.sub(inset, svg)
+
+
+_BOX_TITLE = re.compile(
+    r'(?P<shape><g class="(?P<id>[A-Za-z0-9+/=]+)[^"]*"><g class="shape"\s*><rect[^>]*? x="(?P<x>[-\d.]+)"[^>]*/></g>)'
+    r'<text x="[-\d.]+"(?P<rest>[^>]*?)text-anchor:middle'
+)
 _RECT = r'<rect x="(?P<x>[-\d.]+)" y="(?P<y>[-\d.]+)" width="(?P<w>[\d.]+)" height="(?P<h>[\d.]+)" '
 _MASK_RECT = re.compile(_RECT + r'fill="(?:rgba\(0,0,0,0.75\)|black)"\s*/?>')
 _LABEL_WASH = re.compile(_RECT + r'[^>]*class="edge-label-wash[^>]*>')

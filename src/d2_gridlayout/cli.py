@@ -9,7 +9,7 @@ from pathlib import Path
 from .cost import Breakdown, evaluate
 from .d2io import load_diagram, read_positions, write_positions
 from .model import Cell, Graph, NodeId, Placement
-from .route import apply_routes
+from .route import apply_routes, inset_titles
 from .rules import Rules, load_rules
 from .solver import anneal, brute_force
 
@@ -86,7 +86,7 @@ def cmd_route(args: argparse.Namespace) -> int:
         print("no [routes] in the rules file", file=sys.stderr)
         return 1
     out = args.output or args.svg
-    out.write_text(apply_routes(args.svg.read_text(), rules.routes))
+    out.write_text(inset_titles(apply_routes(args.svg.read_text(), rules.routes, rules.boxes), rules.boxes))
     print(f"routed {len(rules.routes)} lines into {out}", file=sys.stderr)
     return 0
 

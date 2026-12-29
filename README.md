@@ -101,7 +101,10 @@ listed lines in the rendered SVG, keeping D2's colours, arrowheads and labels:
 "conn -> mux" = {exit = "left", enter = "top", gap = 60, offset = -60}
 ```
 
-Parallel sides give a straight line where the blocks overlap, or a Z.
+Parallel sides give a straight line where the blocks overlap, or a Z. When
+several lines share a side, the straight ones keep their place and the others
+space evenly between them. `split` asks for a Z that bends that many px from
+its start. Labels sit clear of box borders, and box titles sit inside them.
 The same side on both blocks gives a U whose far leg is `gap` px beyond them.
 Perpendicular sides give an L whose last leg is `gap` px long. `offset` moves
 the line along the entry side, so that two lines between the same blocks stay
